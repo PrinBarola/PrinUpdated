@@ -312,7 +312,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 // ----------------- UPDATED: GET endpoints for details/history -----------------
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
     if ($_GET['action'] === 'load_bins') {
-        // ...existing load_bins code...
         $filter = $_GET['filter'] ?? 'all';
 
         // Update join to use janitors table
@@ -322,7 +321,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
         if ($filter !== 'all') {
             $bins_query .= " WHERE bins.status = ?";
         }
-        $bins_query .= " ORDER BY bins.created_at DESC";
+        // ORDER: put FULL bins (or capacity >=100) first, then by capacity desc, then newest
+        $bins_query .= " ORDER BY 
+            CASE 
+                WHEN (bins.status = 'full' OR (bins.capacity IS NOT NULL AND bins.capacity >= 100)) THEN 0
+                ELSE 1
+            END,
+            bins.capacity DESC,
+            bins.created_at DESC";
 
         $stmt = $conn->prepare($bins_query);
         if (!$stmt) {
@@ -396,7 +402,13 @@ $bins = [];
 $bins_query = "SELECT bins.*, CONCAT(j.first_name, ' ', j.last_name) AS janitor_name 
                FROM bins 
                LEFT JOIN janitors j ON bins.assigned_to = j.janitor_id 
-               ORDER BY bins.created_at DESC";
+               ORDER BY 
+                CASE 
+                    WHEN (bins.status = 'full' OR (bins.capacity IS NOT NULL AND bins.capacity >= 100)) THEN 0
+                    ELSE 1
+                END,
+                bins.capacity DESC,
+                bins.created_at DESC";
 $bins_result = $conn->query($bins_query);
 if ($bins_result) {
     while ($row = $bins_result->fetch_assoc()) {
@@ -753,9 +765,6 @@ if ($bins_result) {
         <a href="notifications.php" class="sidebar-item">
           <i class="fa-solid fa-bell"></i><span>Notifications</span>
         </a>
-        <a href="settings.php" class="sidebar-item">
-          <i class="fa-solid fa-gear"></i><span>Settings</span>
-        </a>
         <a href="profile.php" class="sidebar-item">
           <i class="fa-solid fa-user"></i><span>My Profile</span>
         </a>
@@ -854,7 +863,8 @@ if ($bins_result) {
                 <label for="binStatus" class="form-label">Status</label>
                 <select class="form-select" id="binStatus" required>
                   <option value="">Select status</option>
-                  <option value="empty">Empty</option>
+                  <option value="empty">Empty</option>  
+                  <option value="empty">Half Full</option>
                   <option value="full">Full</option>
                   <option value="needs_attention">Needs Attention</option>
                 </select>

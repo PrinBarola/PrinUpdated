@@ -430,9 +430,6 @@ try {
     <a href="notifications.php" class="sidebar-item active">
       <i class="fa-solid fa-bell"></i><span>Notifications</span>
     </a>
-    <a href="settings.php" class="sidebar-item">
-      <i class="fa-solid fa-gear"></i><span>Settings</span>
-    </a>
     <a href="profile.php" class="sidebar-item">
       <i class="fa-solid fa-user"></i><span>My Profile</span>
     </a>

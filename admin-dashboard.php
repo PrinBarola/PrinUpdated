@@ -12,6 +12,80 @@ if (!isAdmin()) {
     header('Location: janitor-dashboard.php');
     exit;
 }
+
+// ----------------- ADDED: AJAX endpoint to return dashboard stats -----------------
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action']) && $_GET['action'] === 'get_dashboard_stats') {
+    // Return bins (same ordering as Bin Management) and active janitors count
+    $dashboard_bins = [];
+    $bins_query = "SELECT bins.*, CONCAT(j.first_name, ' ', j.last_name) AS janitor_name
+                   FROM bins
+                   LEFT JOIN janitors j ON bins.assigned_to = j.janitor_id
+                   ORDER BY
+                     CASE WHEN (bins.status = 'full' OR (bins.capacity IS NOT NULL AND bins.capacity >= 100)) THEN 0 ELSE 1 END,
+                     bins.capacity DESC,
+                     bins.created_at DESC
+                   LIMIT 1000";
+    $bins_res = $conn->query($bins_query);
+    if ($bins_res) {
+        while ($r = $bins_res->fetch_assoc()) $dashboard_bins[] = $r;
+    }
+
+    $activeJanitors = 0;
+    $r = $conn->query("SELECT COUNT(*) AS c FROM janitors WHERE status = 'active'");
+    if ($r && $row = $r->fetch_assoc()) $activeJanitors = intval($row['c'] ?? 0);
+
+    header('Content-Type: application/json');
+    echo json_encode([
+        'success' => true,
+        'bins' => $dashboard_bins,
+        'totalBins' => count($dashboard_bins),
+        'fullBins' => count(array_filter($dashboard_bins, function($b){ return ($b['status'] === 'full' || (isset($b['capacity']) && intval($b['capacity']) >= 100)); })),
+        'activeJanitors' => $activeJanitors
+    ]);
+    exit;
+}
+// ----------------- end AJAX endpoint -----------------
+
+// ---------------------- ADDED: fetch initial stats & bins ----------------------
+$totalBins = 0;
+$fullBins = 0;
+$dashboard_bins = [];
+$activeJanitors = 0;
+
+// safe best-effort queries
+try {
+    $res = $conn->query("SELECT COUNT(*) AS c FROM bins");
+    if ($res) {
+        $row = $res->fetch_assoc();
+        $totalBins = intval($row['c'] ?? 0);
+    }
+
+    $res = $conn->query("SELECT COUNT(*) AS c FROM bins WHERE status = 'full' OR (capacity IS NOT NULL AND capacity >= 100)");
+    if ($res) {
+        $row = $res->fetch_assoc();
+        $fullBins = intval($row['c'] ?? 0);
+    }
+
+    $r = $conn->query("SELECT COUNT(*) AS c FROM janitors WHERE status = 'active'");
+    if ($r && $row = $r->fetch_assoc()) $activeJanitors = intval($row['c'] ?? 0);
+
+    // Get bins list, put full bins first
+    $bins_query = "SELECT bins.*, CONCAT(j.first_name, ' ', j.last_name) AS janitor_name
+                   FROM bins
+                   LEFT JOIN janitors j ON bins.assigned_to = j.janitor_id
+                   ORDER BY
+                     CASE WHEN (bins.status = 'full' OR (bins.capacity IS NOT NULL AND bins.capacity >= 100)) THEN 0 ELSE 1 END,
+                     bins.capacity DESC,
+                     bins.created_at DESC
+                   LIMIT 200";
+    $bins_res = $conn->query($bins_query);
+    if ($bins_res) {
+        while ($r = $bins_res->fetch_assoc()) $dashboard_bins[] = $r;
+    }
+} catch (Exception $e) {
+    // ignore and keep defaults
+}
+// ---------------------- end added section ----------------------
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -109,7 +183,7 @@ if (!isAdmin()) {
             </div>
             <div class="stat-content">
               <h6>Total Bins</h6>
-              <h2 id="totalBins">0</h2>
+              <h2 id="totalBins"><?php echo intval($totalBins); ?></h2>
               <small>Active</small>
             </div>
           </div>
@@ -121,7 +195,7 @@ if (!isAdmin()) {
             </div>
             <div class="stat-content">
               <h6>Full Bins</h6>
-              <h2 id="fullBins">0</h2>
+              <h2 id="fullBins"><?php echo intval($fullBins); ?></h2>
               <small>Needs attention</small>
             </div>
           </div>
@@ -133,7 +207,7 @@ if (!isAdmin()) {
             </div>
             <div class="stat-content">
               <h6>Active Janitors</h6>
-              <h2 id="activeJanitors">0</h2>
+              <h2 id="activeJanitors"><?php echo intval($activeJanitors); ?></h2>
               <small>On duty</small>
             </div>
           </div>
@@ -171,528 +245,44 @@ if (!isAdmin()) {
                 </tr>
               </thead>
               <tbody id="binsTableBody">
+                <?php if (empty($dashboard_bins)): ?>
                 <tr>
                   <td colspan="6" class="text-center py-4 text-muted">No bins found</td>
                 </tr>
+                <?php else: ?>
+                  <?php foreach ($dashboard_bins as $b): ?>
+                    <tr>
+                      <td><strong><?php echo htmlspecialchars($b['bin_code'] ?? $b['bin_id']); ?></strong></td>
+                      <td><?php echo htmlspecialchars($b['location'] ?? ''); ?></td>
+                      <td>
+                        <?php
+                          $s = $b['status'] ?? '';
+                          $display = match($s) {
+                            'full' => 'Full',
+                            'empty' => 'Empty',
+                            'half_full' => 'Half Full',
+                            'needs_attention' => 'Needs Attention',
+                            'disabled' => 'Disabled',
+                            default => $s
+                          };
+                          // badge class
+                          $badge = ($s === 'full') ? 'danger' : (($s === 'empty') ? 'success' : (($s === 'half_full') ? 'warning' : 'secondary'));
+                        ?>
+                        <span class="badge bg-<?php echo $badge; ?>"><?php echo htmlspecialchars($display); ?></span>
+                      </td>
+                      <td class="d-none d-md-table-cell"><?php echo htmlspecialchars($b['last_emptied'] ?? $b['updated_at'] ?? 'N/A'); ?></td>
+                      <td class="d-none d-lg-table-cell"><?php echo htmlspecialchars($b['janitor_name'] ?? 'Unassigned'); ?></td>
+                      <td class="text-end">
+                        <a href="bins.php?action=get_details&bin_id=<?php echo intval($b['bin_id']); ?>" class="btn btn-sm btn-soft-primary">View</a>
+                      </td>
+                    </tr>
+                  <?php endforeach; ?>
+                <?php endif; ?>
               </tbody>
             </table>
           </div>
         </div>
       </div>
-    </main>
-  </div>
-
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
-  <script src="js/bootstrap.bundle.min.js"></script>
-  <script src="js/database.js"></script>
-  <script src="js/dashboard.js"></script>
-  <script>
-    document.addEventListener('DOMContentLoaded', function() {
-      loadDashboardData();
-      setInterval(loadDashboardData, 30000); // Refresh every 30 seconds
-    });
-  </script>
-</body>
-</html>
-
-      <!-- Bins Section -->
-      <section id="binsSection" class="content-section" style="display:none;">
-        <div class="section-header">
-          <div>
-            <h1 class="page-title">Bin Management</h1>
-            <p class="page-subtitle">Manage all trashbins in the system</p>
-          </div>
-          <div class="d-flex gap-2">
-            <div class="input-group" style="max-width: 300px;">
-              <span class="input-group-text bg-white border-end-0"><i class="fas fa-search text-muted"></i></span>
-              <input type="text" class="form-control border-start-0 ps-0" id="searchBinsInput" placeholder="Search bins...">
-            </div>
-            <div class="dropdown">
-              <button class="btn btn-outline-secondary dropdown-toggle" type="button" id="filterBinsDropdown" data-bs-toggle="dropdown">
-                <i class="fas fa-filter me-1"></i>Filter
-              </button>
-              <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="filterBinsDropdown">
-                <li><a class="dropdown-item" href="#" data-filter="all">All Bins</a></li>
-                <li><hr class="dropdown-divider"></li>
-                <li><a class="dropdown-item" href="#" data-filter="full">Full</a></li>
-                <li><a class="dropdown-item" href="#" data-filter="empty">Empty</a></li>
-                <li><a class="dropdown-item" href="#" data-filter="needs_attention">Needs Attention</a></li>
-              </ul>
-          </div>
-          <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addBinModal">
-            <i class="fas fa-plus me-1"></i> Add New Bin
-          </button>
-        </div>
-        </div>
-
-        <div class="card">
-          <div class="card-body p-0">
-            <div class="table-responsive">
-              <table class="table mb-0">
-              <thead>
-                <tr>
-                  <th>Bin ID</th>
-                  <th>Location</th>
-                  <th>Type</th>
-                  <th>Status</th>
-                  <th>Capacity</th>
-                    <th>Assigned To</th>
-                    <th class="text-end">Action</th>
-                </tr>
-              </thead>
-              <tbody id="allBinsTableBody">
-                  <tr>
-                    <td colspan="7" class="text-center py-4 text-muted">No bins found</td>
-                  </tr>
-              </tbody>
-            </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Janitors Section -->
-      <section id="janitorsSection" class="content-section" style="display:none;">
-        <div class="section-header">
-          <div>
-            <h1 class="page-title">Janitor Management</h1>
-            <p class="page-subtitle">Manage janitors and their assignments</p>
-          </div>
-          <div class="d-flex gap-2">
-            <div class="input-group" style="max-width: 300px;">
-              <span class="input-group-text bg-white border-end-0"><i class="fas fa-search text-muted"></i></span>
-              <input type="text" class="form-control border-start-0 ps-0" id="searchJanitorsInput" placeholder="Search janitors...">
-            </div>
-            <div class="dropdown">
-              <button class="btn btn-outline-secondary dropdown-toggle" type="button" id="filterJanitorsDropdown" data-bs-toggle="dropdown">
-                <i class="fas fa-filter me-1"></i>Filter
-              </button>
-              <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="filterJanitorsDropdown">
-                <li><a class="dropdown-item" href="#" data-filter="all">All Janitors</a></li>
-                <li><hr class="dropdown-divider"></li>
-                <li><a class="dropdown-item" href="#" data-filter="active">Active</a></li>
-                <li><a class="dropdown-item" href="#" data-filter="inactive">Inactive</a></li>
-              </ul>
-          </div>
-          <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addJanitorModal">
-            <i class="fas fa-plus me-1"></i> Add New Janitor
-          </button>
-        </div>
-        </div>
-
-        <div class="card">
-          <div class="card-body p-0">
-            <div class="table-responsive">
-              <table class="table mb-0">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Email</th>
-                  <th>Phone</th>
-                  <th>Assigned Bins</th>
-                  <th>Status</th>
-                    <th class="text-end">Action</th>
-                </tr>
-              </thead>
-              <tbody id="janitorsTableBody">
-                  <tr>
-                    <td colspan="6" class="text-center py-4 text-muted">No janitors found</td>
-                  </tr>
-              </tbody>
-            </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Reports Section -->
-      <section id="reportsSection" class="content-section" style="display:none;">
-        <div class="section-header">
-          <div>
-            <h1 class="page-title">Reports & Analytics</h1>
-            <p class="page-subtitle">View system reports and analytics</p>
-          </div>
-          <div class="d-flex gap-2">
-            <button class="btn btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#createReportModal">
-              <i class="fas fa-plus me-1"></i> Create Report
-            </button>
-            <button class="btn btn-primary" onclick="exportReport()">
-            <i class="fas fa-download me-1"></i> Export Report
-          </button>
-          </div>
-        </div>
-
-        <!-- Report Filters -->
-        <div class="row g-4 mb-4">
-          <div class="col-md-3">
-            <div class="stat-card">
-              <div class="stat-icon">
-                <i class="fas fa-trash-can"></i>
-              </div>
-              <div class="stat-content">
-                <h6>Total Collections</h6>
-                <h2>156</h2>
-                <small>This month</small>
-              </div>
-            </div>
-          </div>
-          <div class="col-md-3">
-            <div class="stat-card">
-              <div class="stat-icon warning">
-                <i class="fas fa-clock"></i>
-              </div>
-              <div class="stat-content">
-                <h6>Pending Collections</h6>
-                <h2>23</h2>
-                <small>Needs action</small>
-              </div>
-            </div>
-          </div>
-          <div class="col-md-3">
-            <div class="stat-card">
-              <div class="stat-icon success">
-                <i class="fas fa-check-circle"></i>
-              </div>
-              <div class="stat-content">
-                <h6>Completed</h6>
-                <h2>133</h2>
-                <small>This month</small>
-              </div>
-            </div>
-          </div>
-          <div class="col-md-3">
-            <div class="stat-card">
-              <div class="stat-icon">
-                <i class="fas fa-calendar"></i>
-              </div>
-              <div class="stat-content">
-                <h6>Reports Generated</h6>
-                <h2>24</h2>
-                <small>This month</small>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Report Charts -->
-        <div class="row g-4 mb-4">
-          <div class="col-md-6">
-            <div class="card">
-              <div class="card-header d-flex justify-content-between align-items-center">
-                <h5 class="mb-0"><i class="fas fa-chart-line me-2"></i>Collection Trends</h5>
-                <div class="btn-group btn-group-sm">
-                  <button class="btn btn-outline-secondary active" onclick="filterChart('week', 'trend')">Week</button>
-                  <button class="btn btn-outline-secondary" onclick="filterChart('month', 'trend')">Month</button>
-                  <button class="btn btn-outline-secondary" onclick="filterChart('year', 'trend')">Year</button>
-                </div>
-              </div>
-              <div class="card-body" style="height: 250px; display: flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #f0f4f8 0%, #f8fafc 50%, #f0f7ff 100%);">
-                <div class="text-center text-muted">
-                  <i class="fas fa-chart-area" style="font-size: 48px; opacity: 0.3;"></i>
-                  <p class="mt-2">Chart visualization will be implemented with Chart.js</p>
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="col-md-6">
-            <div class="card">
-              <div class="card-header">
-                <h5 class="mb-0"><i class="fas fa-chart-pie me-2"></i>Collections by Type</h5>
-              </div>
-              <div class="card-body" style="height: 250px; display: flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #f0f4f8 0%, #f8fafc 50%, #f0f7ff 100%);">
-                <div class="text-center text-muted">
-                  <i class="fas fa-chart-pie" style="font-size: 48px; opacity: 0.3;"></i>
-                  <p class="mt-2">Pie chart visualization</p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Recent Reports Table -->
-        <div class="card">
-          <div class="card-header">
-            <h5 class="mb-0"><i class="fas fa-file-alt me-2"></i>Recent Reports</h5>
-          </div>
-          <div class="card-body p-0">
-            <div class="table-responsive">
-              <table class="table mb-0">
-                <thead>
-                  <tr>
-                    <th>Report Name</th>
-                    <th>Type</th>
-                    <th>Date Created</th>
-                    <th>Created By</th>
-                    <th>Status</th>
-                    <th class="text-end">Action</th>
-                  </tr>
-                </thead>
-                <tbody id="reportsTableBody">
-                  <tr>
-                    <td>Monthly Collections Report</td>
-                    <td>Collections</td>
-                    <td>2024-01-15</td>
-                    <td>Admin</td>
-                    <td><span class="badge badge-success">Completed</span></td>
-                    <td class="text-end">
-                      <button class="btn btn-sm btn-link" onclick="viewReport('monthly-collections')"><i class="fas fa-eye me-1"></i>View</button>
-                      <button class="btn btn-sm btn-link" onclick="downloadReport('monthly-collections')"><i class="fas fa-download me-1"></i>Download</button>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>Janitor Performance Report</td>
-                    <td>Performance</td>
-                    <td>2024-01-14</td>
-                    <td>Admin</td>
-                    <td><span class="badge badge-success">Completed</span></td>
-                    <td class="text-end">
-                      <button class="btn btn-sm btn-link" onclick="viewReport('janitor-performance')"><i class="fas fa-eye me-1"></i>View</button>
-                      <button class="btn btn-sm btn-link" onclick="downloadReport('janitor-performance')"><i class="fas fa-download me-1"></i>Download</button>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>Bin Status Report</td>
-                    <td>Status</td>
-                    <td>2024-01-13</td>
-                    <td>Admin</td>
-                    <td><span class="badge badge-warning">Processing</span></td>
-                    <td class="text-end">
-                      <button class="btn btn-sm btn-link" disabled><i class="fas fa-eye me-1"></i>View</button>
-                      <button class="btn btn-sm btn-link" disabled><i class="fas fa-download me-1"></i>Download</button>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Notifications Section -->
-      <section id="notificationsSection" class="content-section" style="display:none;">
-        <div class="section-header">
-          <div>
-            <h1 class="page-title">Notifications & Logs</h1>
-            <p class="page-subtitle">System notifications and activity logs</p>
-          </div>
-          <div class="d-flex gap-2 align-items-center">
-            <div class="form-check form-switch">
-              <input class="form-check-input" type="checkbox" id="alertSoundSwitch" checked>
-              <label class="form-check-label" for="alertSoundSwitch">Alert Sound</label>
-            </div>
-            <div class="dropdown">
-              <button class="btn btn-outline-secondary dropdown-toggle" type="button" id="filterNotificationsDropdown" data-bs-toggle="dropdown">
-                <i class="fas fa-filter me-1"></i>Filter
-          </button>
-              <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="filterNotificationsDropdown">
-                <li><a class="dropdown-item active" href="#" data-filter="all">All Notifications</a></li>
-                <li><hr class="dropdown-divider"></li>
-                <li><a class="dropdown-item" href="#" data-filter="critical">Critical</a></li>
-                <li><a class="dropdown-item" href="#" data-filter="warning">Warning</a></li>
-                <li><a class="dropdown-item" href="#" data-filter="info">Info</a></li>
-              </ul>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-body p-0">
-            <div class="table-responsive">
-              <table class="table mb-0">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Bin ID</th>
-                    <th>Location</th>
-                    <th>Alert Type</th>
-                    <th>Status</th>
-                    <th class="text-end">Action</th>
-                  </tr>
-                </thead>
-                <tbody id="notificationsTableBody">
-                  <tr>
-                    <td colspan="6" class="text-center py-4 text-muted">No notifications found</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-          <div class="card-footer d-flex justify-content-between align-items-center">
-            <div class="btn-group">
-              <button type="button" class="btn btn-sm btn-outline-secondary" id="markAllReadBtn"><i class="fas fa-check-double me-1"></i>Mark All as Read</button>
-              <button type="button" class="btn btn-sm btn-outline-danger" id="clearNotificationsBtn"><i class="fas fa-trash-alt me-1"></i>Clear All</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- My Profile Section -->
-      <section id="myProfileSection" class="content-section" style="display:none;">
-        <div class="section-header">
-          <div>
-            <h1 class="page-title">My Profile</h1>
-            <p class="page-subtitle">Manage your personal information and settings.</p>
-          </div>
-        </div>
-        
-        <!-- Enhanced profile layout with premium card design and better spacing -->
-        <div class="profile-container">
-          <!-- Profile Header Card -->
-          <div class="profile-header-card">
-            <div class="profile-header-content">
-              <div class="profile-picture-wrapper">
-                <img id="profileImg" src="https://ui-avatars.com/api/?name=Admin+User&background=0D6EFD&color=fff&size=150" 
-                     alt="Profile Picture" class="profile-picture">
-                <input type="file" id="photoInput" accept=".png,.jpg,.jpeg" style="display: none;">
-                <button type="button" class="profile-edit-btn" id="changePhotoBtn" title="Change Photo">
-                  <i class="fa-solid fa-camera"></i>
-                </button>
-              </div>
-              <div class="profile-info">
-                <h2 class="profile-name" id="profileName">Admin User</h2>
-                <p class="profile-role" id="profileRole">System Administrator</p>
-                <div id="photoMessage" class="validation-message"></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Profile Content Grid -->
-          <div class="profile-content-grid">
-            <!-- Left Column - Quick Stats -->
-            <div class="profile-sidebar">
-              <div class="profile-stats-card">
-                <h6 class="stats-title">Quick Stats</h6>
-                <div class="stat-item">
-                  <span class="stat-label">Total Bins Managed</span>
-                  <span class="stat-value">48</span>
-                </div>
-                <div class="stat-item">
-                  <span class="stat-label">Active Janitors</span>
-                  <span class="stat-value">12</span>
-                </div>
-                <div class="stat-item">
-                  <span class="stat-label">Member Since</span>
-                  <span class="stat-value">2024</span>
-                </div>
-              </div>
-
-              <div class="profile-menu-card">
-                <h6 class="menu-title">Settings</h6>
-                <a href="#personal-info" class="profile-menu-item active" onclick="showProfileTab('personal-info'); return false;">
-                  <i class="fa-solid fa-user"></i>
-                  <span>Personal Information</span>
-                </a>
-                <a href="#change-password" class="profile-menu-item" onclick="showProfileTab('change-password'); return false;">
-                  <i class="fa-solid fa-key"></i>
-                  <span>Change Password</span>
-                </a>
-              </div>
-            </div>
-
-            <!-- Right Column - Forms -->
-            <div class="profile-main">
-              <div class="tab-content">
-                <!-- Personal Information Tab -->
-                <div class="tab-pane fade show active" id="personal-info">
-                  <div class="profile-form-card">
-                    <div class="form-card-header">
-                      <h5><i class="fa-solid fa-user-circle me-2"></i>Personal Information</h5>
-                    </div>
-                    <div class="form-card-body">
-                      <div id="personalInfoAlert" class="alert alert-message" role="alert"></div>
-                      <form id="personalInfoForm">
-                        <div class="form-row">
-                          <div class="form-group">
-                            <label class="form-label">First Name</label>
-                            <input type="text" class="form-control" id="firstName" value="Admin" required>
-                            <div class="validation-message"></div>
-                          </div>
-                          <div class="form-group">
-                            <label class="form-label">Last Name</label>
-                            <input type="text" class="form-control" id="lastName" value="User" required>
-                            <div class="validation-message"></div>
-                          </div>
-                        </div>
-                        <div class="form-group">
-                          <label class="form-label">Email Address</label>
-                          <input type="email" class="form-control" id="email" value="admin@example.com" required>
-                          <div class="validation-message"></div>
-                        </div>
-                        <div class="form-group">
-                          <label class="form-label">Phone Number</label>
-                          <input type="tel" class="form-control" id="phoneNumber" value="+1 (555) 000-0000" placeholder="11 digits">
-                          <div class="validation-message"></div>
-                        </div>
-                        <div class="form-group">
-                          <label class="form-label">Employee ID</label>
-                          <input type="text" class="form-control" value="ADM-001" readonly style="background-color: #f5f5f5; cursor: not-allowed;">
-                        </div>
-                        <button type="submit" class="btn btn-primary btn-lg">
-                          <i class="fa-solid fa-save me-2"></i>Save Changes
-                        </button>
-                      </form>
-                    </div>
-                  </div>
-                </div>
-                
-                <!-- Change Password Tab -->
-                <div class="tab-pane fade" id="change-password">
-                  <div class="profile-form-card">
-                    <div class="form-card-header">
-                      <h5><i class="fa-solid fa-lock me-2"></i>Change Password</h5>
-                    </div>
-                    <div class="form-card-body">
-                      <div id="passwordAlert" class="alert alert-message" role="alert"></div>
-                      <form id="changePasswordForm">
-                        <div class="form-group">
-                          <label class="form-label">Current Password</label>
-                          <div class="password-input-container">
-                            <input type="password" class="form-control password-input" id="currentPassword" placeholder="Enter current password" required>
-                            <button type="button" class="password-toggle-btn" data-target="#currentPassword">
-                              <i class="fa-solid fa-eye"></i>
-                            </button>
-                          </div>
-                          <div class="validation-message"></div>
-                        </div>
-                        <div class="form-group">
-                          <label class="form-label">New Password</label>
-                          <div class="password-input-container">
-                            <input type="password" class="form-control password-input" id="newPassword" placeholder="Enter new password" required>
-                            <button type="button" class="password-toggle-btn" data-target="#newPassword">
-                              <i class="fa-solid fa-eye"></i>
-                            </button>
-                          </div>
-                          <div class="validation-message"></div>
-                          <div class="password-strength">
-                            <small>Password strength:</small>
-                            <div class="strength-bar">
-                              <div class="strength-fill"></div>
-                            </div>
-                          </div>
-                        </div>
-                        <div class="form-group">
-                          <label class="form-label">Confirm New Password</label>
-                          <div class="password-input-container">
-                            <input type="password" class="form-control password-input" id="confirmNewPassword" placeholder="Confirm new password" required>
-                            <button type="button" class="password-toggle-btn" data-target="#confirmNewPassword">
-                              <i class="fa-solid fa-eye"></i>
-                            </button>
-                          </div>
-                          <div class="validation-message"></div>
-                        </div>
-                        <button type="submit" class="btn btn-primary btn-lg">
-                          <i class="fa-solid fa-lock me-1"></i>Update Password
-                        </button>
-            </form>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
     </main>
   </div>
 
@@ -966,7 +556,60 @@ if (!isAdmin()) {
   <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
   <script src="js/bootstrap.bundle.min.js"></script>
   <script src="js/database.js"></script>
-  <script src="js/admin-dashboard.js"></script>
+  <script src="js/dashboard.js"></script>
+
+  <!-- ADDED: client-side refresh to reflect bins.php/admin-dashboard stats -->
+  <script>
+    // Refresh dashboard counts and bins table by calling this page's AJAX endpoint
+    function loadDashboardData() {
+      $.get(window.location.pathname, { action: 'get_dashboard_stats' }, function(resp) {
+        if (!resp || !resp.success) return;
+        const bins = resp.bins || [];
+        // update counts from server-calculated values (keeps consistent with Bin Management)
+        $('#totalBins').text(resp.totalBins || bins.length);
+        $('#fullBins').text(resp.fullBins || bins.filter(b => (b.status === 'full' || (b.capacity && parseInt(b.capacity) >= 100))).length);
+        $('#activeJanitors').text(resp.activeJanitors || 0);
+
+        // rebuild table body
+        const tbody = $('#binsTableBody');
+        tbody.empty();
+        if (!bins.length) {
+          tbody.html('<tr><td colspan="6" class="text-center py-4 text-muted">No bins found</td></tr>');
+          return;
+        }
+        bins.forEach(b => {
+          const statusMap = {
+            'full': ['danger', 'Full'],
+            'empty': ['success', 'Empty'],
+            'half_full': ['warning', 'Half Full'],
+            'needs_attention': ['info', 'Needs Attention'],
+            'disabled': ['secondary', 'Disabled']
+          };
+          const meta = statusMap[b.status] || ['secondary', b.status || 'N/A'];
+          const lastEmptied = b.last_emptied || b.updated_at || 'N/A';
+          const janitor = b.janitor_name || 'Unassigned';
+          tbody.append(`
+            <tr>
+              <td><strong>${b.bin_code || b.bin_id}</strong></td>
+              <td>${b.location || ''}</td>
+              <td><span class="badge bg-${meta[0]}">${meta[1]}</span></td>
+              <td class="d-none d-md-table-cell">${lastEmptied}</td>
+              <td class="d-none d-lg-table-cell">${janitor}</td>
+              <td class="text-end"><a href="bins.php?action=get_details&bin_id=${b.bin_id}" class="btn btn-sm btn-soft-primary">View</a></td>
+            </tr>
+          `);
+        });
+      }, 'json').fail(function() {
+        // silent
+      });
+    }
+
+    document.addEventListener('DOMContentLoaded', function() {
+      // initial load already rendered by PHP; ensure periodic refresh and immediate sync
+      loadDashboardData();
+      setInterval(loadDashboardData, 30000); // refresh every 30s
+    });
+  </script>
 
 </body>
 </html>
